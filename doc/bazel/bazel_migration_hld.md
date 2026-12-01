@@ -19,10 +19,15 @@
    - [7.a Changes to Existing Build System (Bazel/make Interoperability)](#7a-changes-to-existing-build-system-bazelmake-interoperability)
    - [7.b Bazel Build](#7b-bazel-build)
      - [7.b.1 Groundwork](#7b1-groundwork)
+       - [Build tools and target sysroots](#build-tools-and-target-sysroots)
      - [7.b.2 Managing Patched External Dependencies](#7b2-managing-patched-external-dependencies)
      - [7.b.3 Building Component Containers](#7b3-building-component-containers)
      - [7.b.4 Platform & Device Support](#7b4-platform--device-support)
      - [7.b.5 Debuggability](#7b5-debuggability)
+       - [Runtime and debug-symbol artifacts](#runtime-and-debug-symbol-artifacts)
+       - [Debug container assembly](#debug-container-assembly)
+       - [Migration with Make-built base images](#migration-with-make-built-base-images)
+       - [Initial integration and validation](#initial-integration-and-validation)
    - [7.c Affected Systems](#7c-affected-systems)
      - [Dependency Changes](#dependency-changes)
      - [Changed Repositories](#changed-repositories)
@@ -106,11 +111,12 @@ Users can control whether they want to build with Bazel or GNU make with a comma
 $ make target/docker-sysmgr.gz
 # Builds make-based target as usual
 
-$ BUILD_WITH_BAZEL_WHEN_AVAILABLE=y make target/docker-sysmgr.gz
-# make runs Bazel to build the target
+$ BAZEL_MIN_READINESS=experimental make target/docker-sysmgr.gz
+# make runs Bazel to build every target that declares at least
+# `experimental` Bazel readiness
 ```
 
-This flag will start off disabled by default. The implementation of this flag's semantics is defined in [section 7.a](#7a-changes-to-existing-build-system-bazelmake-interoperability).
+Each component declares how Bazel-ready it is in its recipe (`experimental` or `stable`, a maintainer's judgement), and the `BAZEL_MIN_READINESS` knob selects which declarations are honoured. The knob starts off as `bazel_disabled` by default, so nothing builds with Bazel unless requested. The implementation of these semantics is defined in [section 7.a](#7a-changes-to-existing-build-system-bazelmake-interoperability).
 
 To minimize disruption, we propose the following phases to the migration:
 
@@ -119,7 +125,7 @@ To minimize disruption, we propose the following phases to the migration:
 Phase 1 will introduce Bazel as an optional build system for some components.
 The goal is to validate whether and how SONiC could most benefit from Bazel.
 
-For this phase, `BUILD_WITH_BAZEL_WHEN_AVAILABLE` will be turned off by default.
+For this phase, `BAZEL_MIN_READINESS` will default to `bazel_disabled`.
 We will aim to migrate entire containers at once, though it's possible that a container can have _some_ Bazel-built parts and some Make-built parts.
 We will start adding Bazel builds for leaf, small containers such as `sysmgr`, `p4rt`, and the small watchdog binaries, and continue onto progressively larger leaf containers until we have sufficient coverage to be representative of the benefits and challenges that Bazel poses.
 
@@ -159,13 +165,13 @@ If we decide to move forward, we will continue onto Phase 2.
 
 ##### Phase 2: Migration Period
 
-At the start of this phase, we will flip `BUILD_WITH_BAZEL_WHEN_AVAILABLE` to be on by default.
+At the start of this phase, we will flip the default of `BAZEL_MIN_READINESS` to `experimental`, so every component that declares a readiness level builds with Bazel by default.
 This will signal to the community that we do intend to adopt Bazel, and that they should start adopting it into their internal forks if they haven't already.
 
 This will require an up-front effort to reconcile regressions that may have happened between the start and end of Phase 1.
-However, by turning `BUILD_WITH_BAZEL_WHEN_AVAILABLE` on, we'll also be making the Bazel build **blocking in CI**. As a consequence, any changes that break the Bazel build will have to be fixed before they're merged.
+However, by raising the default of `BAZEL_MIN_READINESS`, we'll also be making the Bazel build **blocking in CI**. As a consequence, any changes that break the Bazel build will have to be fixed before they're merged.
 
-It is possible that, at this point, the need arises for a per-component Bazel toggle. This is left as an [open question](#14-openaction-items---if-any).
+The per-component `_BAZEL_READINESS` declaration already acts as the per-component toggle: maintainers graduate a component from `experimental` to `stable` when they consider its Bazel build canonical, and consumers can raise `BAZEL_MIN_READINESS=stable` to build only those.
 
 We expect to increase coverage of targets that build with Bazel. Specifically, we'll transition to building the base layers (`docker-base-*`, `docker-config-engine-*`, and `docker-swss-layer-*`) with Bazel by default.
 As a consequence, by the end of this phase, we expect most users to be able to build their components entirely in Bazel, without the need of a slave container.
@@ -191,7 +197,7 @@ We propose the following structure:
         - Changes in versions of third party dependencies (Bazel modules, apt deps, or Python deps) will be flagged by a CI job.
         - Whenever a version of a third party dependency differs between Bazel and Make (in `files/build/versions-public/build/build-sonic-slave-trixie`), the CI job will fail.
     - The build working group will keep an eye on changes to the Make-based build system, and try to incorporate them into the Bazel system quickly. This will prevent technical debt from building up in preparation for Phase 2.
-- At the beginning of Phase 2: Bazel builds are blocking pre-submit. When we flip the default of `BUILD_WITH_BAZEL_WHEN_AVAILABLE`, the components that are migrated to Bazel will now be blocking the pre-submit checks.
+- At the beginning of Phase 2: Bazel builds are blocking pre-submit. When we raise the default of `BAZEL_MIN_READINESS`, the components that declare a readiness level will now be blocking the pre-submit checks.
 
 This phased approach allows us to establish critical infrastructure and let the build mature before we make it required for anyone.
 
@@ -212,7 +218,7 @@ The migration must satisfy the following requirements:
     * Resulting containers are comparable to those of the current system in size, runtime performance, and memory footprint
     * No regression in functionality of the produced images
 4. Gradual migration
-    * Bazel and GNU make coexist, with per-component opt-in and opt-out controlled by a single flag
+    * Bazel and GNU make coexist, with per-component opt-in via declared readiness levels, filtered by a single build knob
     * Components are migrated one at a time, starting from the least depended-on
     * A CI pipeline that validates the Bazel build to prevent drift between the two systems
 5. Platform and device coverage
@@ -245,52 +251,57 @@ The following sections will explain different parts of that PR.
 
 During the migration, Bazel and make will have to interoperate. This section explains the changes needed in the current build system to make that happen.
 
-We propose to **extend the existing build system to add the ability to build some targets with Bazel**. For example, with [docker-sysmgr](https://github.com/sonic-net/sonic-buildimage/blob/e09be005b19c3521c674e4415d08a25648fc15f4/rules/docker-sysmgr.mk#L21-L30):
+We propose to **extend the existing build system to add the ability to build some targets with Bazel**. For example, with [docker-sysmgr](https://github.com/sonic-net/sonic-buildimage/blob/54eb0632ba9dc93e784665280ce4ec19c122cef1/rules/docker-sysmgr.mk#L19-L24):
 
 ```diff
 # From sonic-buildimage#28005/rules/docker-sysmgr.mk
 
 ...
-+ifeq ($(BUILD_WITH_BAZEL_WHEN_AVAILABLE),n)
++# Bazel build. Selected only when BAZEL_MIN_READINESS is at or below the
++# readiness declared here; otherwise the legacy attributes apply and these
++# go unread.
++$(DOCKER_SYSMGR)_BAZEL_BASE += $(DOCKER_CONFIG_ENGINE_TRIXIE)
++$(DOCKER_SYSMGR)_BAZEL_READINESS = experimental
++SONIC_BAZEL_DOCKER_IMAGES += $(DOCKER_SYSMGR)
 +
 SONIC_DOCKER_IMAGES += $(DOCKER_SYSMGR)
 SONIC_INSTALL_DOCKER_IMAGES += $(DOCKER_SYSMGR)
-+
-+else
-+
-+$(DOCKER_SYSMGR)_BAZEL_BASE += $(DOCKER_CONFIG_ENGINE_TRIXIE)
-+SONIC_BAZEL_DOCKER_IMAGES += $(DOCKER_SYSMGR)
-+SONIC_TRIXIE_DOCKERS += $(DOCKER_SYSMGR)
-+
-+endif
 ...
 ```
 
-As shown in the example, the `BUILD_WITH_BAZEL_WHEN_AVAILABLE` configuration flag will toggle the entire Bazel behavior. When switched off, the system will use the regular make-based build:
+As shown in the example, both the Make and Bazel attribute sets are declared unconditionally; `slave.mk` picks one path per docker and leaves the other set unread. A docker opts in by joining the `SONIC_BAZEL_DOCKER_IMAGES` target group and declaring a readiness level (`experimental` or `stable`), and the `BAZEL_MIN_READINESS` configuration knob decides which declarations are honoured. At the default, `bazel_disabled`, the system uses the regular make-based build:
 
 ```make
 # From sonic-buildimage#28005/rules/config
 
 ...
-# Build eligible dockers (those registered in SONIC_BAZEL_DOCKER_IMAGES) with
-# Bazel instead of the legacy `docker build` flow.
-# When disabled, fall back to the normal Make docker build.
-BUILD_WITH_BAZEL_WHEN_AVAILABLE ?= n
+# Lowest readiness a component must declare for it to be built with Bazel.
+# A component opts in by setting $(DOCKER_FOO)_BAZEL_READINESS in its recipe.
+# Anything below this bar, or with no declared readiness at all,
+# falls back to the normal Make docker build.
+#
+#	bazel_disabled :  never build with Bazel
+#	experimental   :  build dockers declaring `experimental` or `stable`
+#	stable         :  build only dockers declaring `stable`
+BAZEL_MIN_READINESS ?= bazel_disabled
 ```
 
-This flag is defined in [rules/config](https://github.com/sonic-net/sonic-buildimage/blob/e09be005b19c3521c674e4415d08a25648fc15f4/rules/config#L164-L177), along with another flag to control where the Bazel cache directory goes, `SONIC_BAZEL_CACHE_SOURCE`.
+This knob is defined in [rules/config](https://github.com/sonic-net/sonic-buildimage/blob/54eb0632ba9dc93e784665280ce4ec19c122cef1/rules/config#L174-L182), along with another flag to control where the Bazel cache directory goes, `SONIC_BAZEL_CACHE_SOURCE`. [`slave.mk` validates and filters the declarations](https://github.com/sonic-net/sonic-buildimage/blob/54eb0632ba9dc93e784665280ce4ec19c122cef1/slave.mk#L1371-L1413): an invalid readiness value is a build error, as is a readiness level declared outside the group (where it would otherwise silently do nothing); dockers that clear the bar are removed from the legacy `DOCKER_IMAGES` lists; and debug images inherit their parent's readiness.
 
-We modify the rules execution engine to create targets for this new target type. In [`slave.mk`](https://github.com/sonic-net/sonic-buildimage/blob/e09be005b19c3521c674e4415d08a25648fc15f4/slave.mk#L1413-L1420):
+We modify the rules execution engine to create targets for this new target type. In [`slave.mk`](https://github.com/sonic-net/sonic-buildimage/blob/54eb0632ba9dc93e784665280ce4ec19c122cef1/slave.mk#L1553-L1561):
 
 ```make
 # From sonic-buildimage#28005/slave.mk
 
 ...
-# Targets for building docker images with Bazel.
+# Targets for building docker images (and debug images) with Bazel.
 $(addprefix $(TARGET_PATH)/, $(SONIC_BAZEL_DOCKER_IMAGES)) : $(TARGET_PATH)/%.gz : .platform \
-		$$(addprefix $(TARGET_PATH)/,$$($$*.gz_BAZEL_BASE))
+		$$(addprefix $(TARGET_PATH)/,$$($$*.gz_BAZEL_BASE)) \
+		FORCE_BAZEL
 	$(HEADER)
-	bazel run --config=slave //dockers/$*:write_$*.gz $(LOG)
+	bazel build //dockers/$*:$*.gz $(LOG)
+	out=$$(bazel cquery --output=files //dockers/$*:$*.gz 2>> $(PROJECT_ROOT)/$@.log)
+	cmp -s "$$out" $@ || { cp -f "$$out" $@ && chmod +w $@; }
 	$(FOOTER)
 
 SONIC_TARGET_LIST += $(addprefix $(TARGET_PATH)/, $(SONIC_BAZEL_DOCKER_IMAGES))
@@ -325,6 +336,35 @@ As part of preparing the repository for the migration, we have done the followin
 > This is not a regression, but it is one more synchronization point that we'll need to keep up to date temporarily.
 
 Please note that this groundwork alone is not sufficient to guarantee full reproducibility. For instance, we'll still rely on `snapshot.debian.org` being available. However, this brings us close enough that we can start working on the Bazel build.
+
+###### Build tools and target sysroots
+
+The **execution platform** runs build actions; the **target platform** runs the resulting software. Keep their dependencies distinct:
+
+| Dependency | Placement |
+| --- | --- |
+| Compiler and linker | Shared toolchain: runs on the execution platform, produces target code |
+| Generators and their runtime libraries/data | Pinned Bazel tools or toolchains; shared `build_tools` set for Debian tools |
+| System headers and libraries used for compilation/linking | Target `sysroot` |
+| Component libraries and container contents | Explicit target dependencies and runtime/debug packages |
+
+Prefer existing Bazel toolchains. For Debian generators, reuse `sonic-build-infra`'s `build_tools` set and centralized pinned package resolution. Keep compiler baseline packages in `sysroot`; avoid component-local downloaders for the same tools.
+
+Use **`cfg = "exec"`** on dependencies that supply programs run by an action or their runtime bundles. For example, in a custom rule:
+
+```starlark
+attrs = {
+    "generator": attr.label(executable = True, cfg = "exec"),
+    "tool_bundle": attr.label(allow_single_file = True, cfg = "exec"),
+    "deps": attr.label_list(),
+}
+```
+
+A bundle is not itself executable. Its package dependencies inherit its configuration; target-library dependencies keep the consuming rule's configuration. Package-set names alone do not select architecture. Declare the tool's executable, libraries, interpreters and data as action inputs, and align its configuration with the action's execution platform. See [Bazel configurations](https://bazel.build/extending/rules#configurations) and [toolchain guidance](https://bazel.build/extending/toolchains#toolchains-and-configurations).
+
+**SAI example:** Doxygen, Aspell and the English dictionary come from `build_tools`; the generator consumes their bundle with `cfg = "exec"`, then generated C is compiled for the target. An ARM64 worker cross-compiling for ARMHF must use ARM64 generators and ARMHF target libraries.
+
+Validate tool selection in the consumer's configured graph and run generation plus target compilation for each supported pair. Native AMD64 and ARM64 builds alone do not prove cross-compilation support.
 
 ##### 7.b.2 Managing Patched External Dependencies
 
@@ -440,6 +480,22 @@ $ bazel build <target> --config=broadcom # Equivalent to the above.
 
 We will implement automatic debug container generation, mirroring the current system.
 
+The runtime image and its debug variant will use the same runtime binaries. For each packaged binary, we will build a linked ELF with debug information and derive both the deployed runtime copy and its detached debug information from that ELF. The debug image will extend the runtime image with the detached information and debugging tools. In this section, "debug symbols" includes the DWARF information needed for source-level debugging.
+
+```mermaid
+flowchart TD
+    A["Build binary with debug information"] --> B["sonic_deploy_tar splits the linked ELF"]
+    B --> C["Runtime binary with debug information removed"]
+    B --> D["Detached debug symbols"]
+    C --> E["Runtime image"]
+    D --> F["debug_symbols_layer"]
+    E --> G["Debug image"]
+    F --> G
+    H["GDB and debugging tools"] --> G
+```
+
+###### Runtime and debug-symbol artifacts
+
 When specifying a component that contains debuggable artifacts, maintainers can replace `tar` with `sonic_deploy_tar` (defined in `sonic_build_infra`):
 
 ```starlark
@@ -457,11 +513,32 @@ sonic_deploy_tar(
 )
 ```
 
-This rule allows us to do two things:
-- Specify which binaries are supposed to be debuggable, through the `binaries` attribute.
-- Specify whether we should _force Bazel to produce debug builds_ (and therefore have some debug information to bundle in debug containers).
+The `binaries` attribute identifies the ELF files installed by this package, including executables and shared libraries. For each entry, `sonic_deploy_tar` splits one linked ELF into a runtime copy with debug information removed and a detached debug file. The runtime tar installs that runtime copy at the requested path. Deriving both outputs from the same linked ELF ensures that the debug information describes the deployed binary.
 
-This metadata will be propagated through the Bazel dependency tree, and OCI images will be able to consume it. For instance, if we have the following structure:
+For Bazel source targets that honor these options, `force_debug_build = True` applies the following settings to the packaging input before the split:
+
+```text
+--copt=-g
+--strip=never
+--linkopt=-Wl,--build-id
+```
+
+The selected compilation mode and optimization settings are retained. This allows an optimized runtime binary to have source-level debug information available during packaging. The transition gives Bazel a separately cacheable configuration for this input. Prebuilt ELF files must already provide the debug information needed for the split.
+
+The split uses `objcopy --only-keep-debug` to extract the detached file, then `objcopy --strip-debug --add-gnu-debuglink` to produce the runtime copy. It removes debug information while preserving the dynamic symbols needed to load a shared library. The rule produces these targets:
+
+| Target | Outputs | Use |
+| --- | --- | --- |
+| `:<name>` | Runtime tar; `DebugSymbolsInfo` metadata references the separate detached debug files | Runtime image and automatic symbol collection |
+| `:<name>.debug_symbols` | Standalone tar containing the detached debug files | CI artifacts, release artifacts, and debugging outside a container build |
+
+Both the standalone tar and the container symbol layer place detached files under `/usr/lib/debug/.build-id/NN/REST.debug`, where `NN` and `REST` are the first two and remaining hexadecimal characters of the ELF build ID. GDB can use this build ID to find the matching file. The runtime ELF also carries a `.gnu_debuglink` entry with the detached filename and its checksum (CRC). See [GDB's separate debug file documentation](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Separate-Debug-Files.html).
+
+CI and release pipelines should retain or publish the standalone symbol tar alongside its matching runtime package for each architecture and build configuration. Artifact metadata should record the source revision, build configuration, build IDs, and checksums. A source revision alone is insufficient to establish a binary/symbol match. This delivery format is a tar archive; Debian debug packages can be added when a consumer requires them.
+
+###### Debug container assembly
+
+The runtime target exposes its detached files through `DebugSymbolsInfo`, which OCI image assembly can consume. For instance, if we have the following structure:
 
 ```starlark
 sonic_deploy_tar(
@@ -480,7 +557,7 @@ oci_image(
 )
 ```
 
-Then we can use the custom `debug_symbols_layer` (also from `sonic_build_infra`) to crawl up the Bazel dependency tree using a [Bazel aspect](https://bazel.build/extending/aspects), gathering all the debug symbols, and then use it as the debug layer of a container:
+Then we can use the custom `debug_symbols_layer` (also from `sonic_build_infra`) to traverse the image dependency graph using a [Bazel aspect](https://bazel.build/extending/aspects). It collects debug-symbol artifacts exposed by Bazel-managed content and packages them as an OCI layer:
 
 ```starlark
 debug_symbols_layer(
@@ -500,6 +577,38 @@ oci_image(
 ```
 
 Users will then be able to load these containers into switches normally for debugging.
+
+The debug image uses `hello_image` as its base, so it inherits the exact runtime files for which the symbol layer was collected. The collector follows `base` and `tars` attributes and reads `DebugSymbolsInfo` providers. This includes packages reached through `flatten.tars`. It does not scan image contents or resolve native shared-library dependencies from ELF files. Each library that needs automatic symbol collection must therefore have a reachable symbol-producing package target.
+
+###### Migration with Make-built base images
+
+During [Phase 1](#phase-1-trial-of-bazel-infrastructure), Bazel consumes Make-built base images. Importing an image archive alone does not expose Bazel symbol metadata for the binaries inside it, so those binaries remain outside automatic symbol discovery. For example, the [sysmgr prototype](https://github.com/sonic-net/sonic-buildimage/blob/3bcb4b6b2efd0e4ae22d8317f67487c5f9e95809/dockers/docker-sysmgr/BUILD.bazel#L10-L73) obtains `libswsscommon` from its imported config-engine base.
+
+We propose handling each imported component in one of these ways:
+
+- Keep the Make-built runtime binary and explicitly supply the detached symbols produced for that same Make build. The imported runtime and symbol artifacts must be tied together by their build provenance, validated build IDs, and debug-link checksums when present.
+- Move the runtime binary and its symbols into Bazel together. During Phase 1, a derived image can install the Bazel runtime tar over the imported base and collect its matching symbols. Validation must confirm that the container loads the Bazel-produced library. During Phase 2, the runtime package can move into a shared Bazel-built base layer.
+
+Until a matching symbol payload is available, the debug coverage for the imported component must be documented as incomplete. Symbols from an independent rebuild cannot be paired using source revision alone. The same rule applies to prebuilt third-party libraries.
+
+###### Initial integration and validation
+
+We propose `sonic-swss-common` as an initial shared-library integration:
+
+1. Replace its per-architecture `dist_loose` tar rules with `sonic_deploy_tar`, with `force_debug_build = True`. Put `libswsscommon_consolidated.so` and `swssloglevel` in `binaries`, while retaining the library's installed filename, SONAME symlinks, configuration files, and the public `//dist:libswsscommon_pkg` target.
+2. Expose an architecture-selecting symbol target backed by the generated per-architecture `.debug_symbols` targets. CI will publish that tar beside the runtime package for AMD64 and ARM64.
+3. Include the matching Bazel runtime package in a consuming runtime image. Point `debug_symbols_layer` at that image and add the resulting layer and debugging tools to its debug variant.
+
+The packaging and container validation will check:
+
+- The runtime library contains the expected SONAME and is installed with the required filenames and symlinks.
+- The runtime copy has its DWARF debug sections removed, and the detached file contains source-level debug information.
+- The runtime and detached file have matching build IDs, and the runtime's debug link validates the detached file.
+- GDB automatically finds the detached file and resolves a known function to its source file and line from both the staged package and the debug container.
+- The container loads the intended runtime library, and the debug variant extends the same runtime image with the symbol and tooling layers.
+- These checks pass for each supported architecture and build configuration.
+
+The symbol layer contains detached ELF debug information. Source-file bundling and split-DWARF side files (`.dwo` or `.dwp`) require separate collection support if adopted later.
 
 #### 7.c Affected Systems
 
@@ -549,9 +658,9 @@ However, this also presents a good opportunity for members of the community to a
 
 ### 13. Testing Requirements/Design  
 
-There are no new SONiC functional, unit, or system tests required.
+There are no new SONiC functional behaviors to test. Build and packaging validation is required, including the debug-artifact and container checks in [7.b.5](#initial-integration-and-validation).
 
-However, we will be adding CI jobs to validate the Bazel builds in the required environments, as outlined in the [CI considerations](#ci-considerations) section, as well as other equivalence characteristics we need (such as image size, and file layout diffs with the Make-built images).
+We will add CI jobs to validate the Bazel builds in the required environments, as outlined in the [CI considerations](#ci-considerations) section, as well as other equivalence characteristics we need (such as image size, and file layout diffs with the Make-built images).
 We expect to be able to leverage remote caching to make these builds significantly more performant than the alternative.
 
 #### 13.1. Unit Test cases  
@@ -561,7 +670,7 @@ We expect to be able to leverage remote caching to make these builds significant
 ### 14. Open/Action items - if any 
 
 - **Should we add a per-component toggle during the migration?**
-    - If necessary, it's entirely possible to add a per-target flag, so that individual components can be toggled without affecting the rest of the build. We're not confident that the feature is needed, and the effort to implement it is relatively low, therefore we've left it out of this document.
+    - Addressed: each component now declares its own `_BAZEL_READINESS` level (`experimental` or `stable`), and the `BAZEL_MIN_READINESS` build knob filters which declarations are honoured. Individual components can thus be toggled (or graduated) without affecting the rest of the build.
 
 - **If we stand up a public remote cache, how would the hosting and trust models work?**
     - This area has extensive prior art, but a rough sketch would be that the cache would be hosted in current Azure infrastructure, and only CI jobs are allowed to write to it.
