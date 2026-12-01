@@ -282,18 +282,19 @@ copied version directory does not provide this version-to-version comparison.
    and overlay integrity values. Record the patch SHA-256 and validation result.
    These checks establish patch completeness; retain the required build and test
    validation separately.
-5. Upload the patch to a durable location accessible to reviewers, such as a
-   revision-pinned GitHub Gist or repository artifact. Always include both
-   **View colored patch** and **Download raw patch** links in the PR description,
-   with the compared versions and commits, checksum and verification result.
-   Use the HTML diff viewer for the first link and the raw patch for the second;
-   a raw download alone displays plain text. Pin both links to the same artifact
-   revision and verify they open the intended patch. Download the raw file again
-   and verify its checksum. After candidate edits or rebases, recheck the
-   comparison, regenerate its revision header and patch as needed, and update
-   both links together. Also recheck when the relevant published baseline
-   changes. Keep updating the same unpublished candidate under the
-   version policy; refreshing a patch does not require another version bump.
+5. Upload the verified `.patch` or `.diff` file to a GitHub Gist accessible to
+   reviewers. Temporary branches are ineligible for storing review patches
+   because branch cleanup can make their files unreachable. In the PR description,
+   link **View colored patch** to the Gist HTML at its full revision SHA and
+   **Download raw patch** to the same file under `raw/<revision>/<filename>`.
+   For several releases, one Gist can hold a file per release. Use each file's
+   Gist anchor in the corresponding commit message and put both links in its
+   PR table row. Include the compared versions and commits, SHA-256 and
+   verification result. Open each colored link to check that it displays the
+   intended diff, then download the raw link and verify its SHA-256.
+   Recheck after candidate edits, rebases or a change to the published baseline.
+   When the patch changes, publish the new Gist revision and update the links
+   together. The existing unpublished candidate version can carry the revision.
 
 When an upstream source archive changes, the registry patch must include its
 old/new recipe URL, revision and integrity. Link the upstream source comparison
