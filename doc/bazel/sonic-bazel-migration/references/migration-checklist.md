@@ -17,7 +17,8 @@ Select the applicable [migration workflow](migration-workflow.md) sections befor
 - Capture reference artifacts and test results tied to a known source revision and environment.
 - For a PR refresh, record the current base and head and validate their combination; check whether the desired fix already exists before preserving a workaround.
 - Preserve upstream authorship and useful commit history when adopting existing work.
-- For a [component going upstream](../SKILL.md#upstream-a-bazel-component-from-its-fork), record the fork sync PR, its passing CI and merge commit, and the upstream draft from the fork default to the upstream default. Update the tracker with any replacement PR.
+- For a [component going upstream](../SKILL.md#upstream-a-bazel-component-from-its-fork), record the preserved candidate and fork-only work, matching fork/upstream default SHAs after sync, and the rebased `upload` SHA. Link the passing fork CI for that SHA before opening the upstream draft from `securely1g:upload`.
+- Track upstream reviews, CI and follow-up fixes on the same PR and branch. For each fix, verify that both its commit message and PR description identify the triggering upstream commit and PR, the review comment, or the concrete local cause and available evidence. Record updated check results against the new SHA.
 
 **Completion evidence:** a declared configuration matrix, reproducible baseline commands, and an output/test inventory.
 
